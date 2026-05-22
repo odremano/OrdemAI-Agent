@@ -4,6 +4,14 @@ import { SYSTEM_PROMPT } from "@/lib/system-prompt";
 
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 
+function getMaxTokens(): number {
+  const raw = process.env.OPENROUTER_MAX_TOKENS;
+  if (!raw) return 600;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 600;
+  return Math.floor(parsed);
+}
+
 function toLLMRole(role: Message["role"]): "user" | "assistant" {
   if (role === "user") return "user";
   return "assistant";
@@ -23,6 +31,7 @@ function getClient(): OpenAI {
 
 export async function generateAssistantReply(history: Message[]): Promise<string> {
   const model = process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini";
+  const maxTokens = getMaxTokens();
 
   const response = await getClient().chat.completions.create({
     model,
@@ -34,6 +43,7 @@ export async function generateAssistantReply(history: Message[]): Promise<string
       })),
     ],
     temperature: 0.6,
+    max_tokens: maxTokens,
   });
 
   const content = response.choices[0]?.message?.content?.trim();
