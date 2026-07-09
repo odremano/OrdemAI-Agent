@@ -2,7 +2,9 @@
   "name": "agente-whatsapp",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=20.9.0" },
+  "engines": {
+    "node": ">=20.9.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -11,6 +13,7 @@
   },
   "dependencies": {
     "better-sqlite3": "^11.7.0",
+    "ioredis": "^5.10.1",
     "next": "^16.0.0",
     "openai": "^4.77.0",
     "react": "^19.0.0",
