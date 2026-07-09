@@ -39,6 +39,13 @@ interface ParsedTransactionCommand {
 interface PendingFinanceTransaction {
   transaction: SureTransactionInput;
   category_name: string | null;
+  account_name: string | null;
+}
+
+interface FinanceAccountOption {
+  id: string;
+  label: string;
+  description?: string;
 }
 
 function enabled(): boolean {
@@ -110,6 +117,26 @@ function parseCategories(payload: unknown): FinanceCategoryCandidate[] {
     .filter((item): item is FinanceCategoryCandidate => Boolean(item));
 }
 
+function parseAccounts(payload: unknown): FinanceAccountOption[] {
+  return extractFirstArray(payload)
+    .map((item) => {
+      const rec = asRecord(item);
+      const nested = asRecord(rec.account);
+      const source = Object.keys(nested).length > 0 ? nested : rec;
+      const id = pickString(source, ["id", "uuid", "account_id"]);
+      const label = pickString(source, ["name", "nombre", "label", "display_name", "title"]);
+      if (!id || !label) return null;
+
+      const balance = pickString(source, ["balance", "current_balance"]);
+      const currency = pickString(source, ["currency", "currency_code"]);
+      const description = balance ? `${balance}${currency ? ` ${currency}` : ""}` : currency;
+      const option: FinanceAccountOption = { id, label };
+      if (description) option.description = description;
+      return option;
+    })
+    .filter((item): item is FinanceAccountOption => Boolean(item));
+}
+
 function formatSimpleList(title: string, payload: unknown, limit: number, keys: string[]): string {
   const items = extractFirstArray(payload).slice(0, limit);
   if (items.length === 0) return `${title}\nNo encontré resultados.`;
@@ -159,6 +186,55 @@ function parseAmount(raw: string): number | null {
 
   const amount = Number(normalized);
   return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
+function formatAccountOptions(accounts: FinanceAccountOption[]): string {
+  const lines = ["Elige la cuenta para registrar este movimiento:"];
+  accounts.slice(0, 10).forEach((account, index) => {
+    const suffix = account.description ? ` - ${account.description}` : "";
+    lines.push(`${index + 1}) ${account.label}${suffix}`);
+  });
+  lines.push("Responde con el número o nombre de la cuenta, o CANCELAR.");
+  return lines.join("\n");
+}
+
+function resolveAccount(input: string, accounts: FinanceAccountOption[]): FinanceAccountOption | null {
+  const cleaned = input.trim();
+  if (!cleaned) return null;
+
+  if (/^\d+$/.test(cleaned)) {
+    const index = Number(cleaned) - 1;
+    if (index >= 0 && index < accounts.length) return accounts[index];
+  }
+
+  const normalized = normalizeSpaces(cleaned);
+  const byId = accounts.find((account) => account.id === cleaned);
+  if (byId) return byId;
+
+  const exact = accounts.find((account) => normalizeSpaces(account.label) === normalized);
+  if (exact) return exact;
+
+  const partialMatches = accounts.filter((account) => normalizeSpaces(account.label).includes(normalized));
+  return partialMatches.length === 1 ? partialMatches[0] : null;
+}
+
+async function getAccountOptions(): Promise<FinanceAccountOption[]> {
+  return parseAccounts(await listAccounts(1, 25));
+}
+
+function getConfiguredAccount(): FinanceAccountOption | null {
+  const id = process.env.SURE_DEFAULT_ACCOUNT_ID?.trim();
+  if (!id) return null;
+  return { id, label: "Cuenta configurada" };
+}
+
+async function resolveAccountForPending(): Promise<FinanceAccountOption | FinanceAccountOption[] | null> {
+  const configured = getConfiguredAccount();
+  if (configured) return configured;
+
+  const accounts = await getAccountOptions();
+  if (accounts.length <= 1) return accounts[0] ?? null;
+  return accounts;
 }
 
 function detectCurrency(text: string): SureCurrency {
@@ -276,6 +352,7 @@ function pendingFromContext(context: SessionContext): PendingFinanceTransaction 
       tag_ids: Array.isArray(transaction.tag_ids) ? transaction.tag_ids.filter((item): item is string => typeof item === "string") : undefined,
     },
     category_name: typeof pending.category_name === "string" ? pending.category_name : null,
+    account_name: typeof pending.account_name === "string" ? pending.account_name : null,
   };
 }
 
@@ -303,24 +380,27 @@ async function buildPendingTransaction(parsed: ParsedTransactionCommand): Promis
       nature: parsed.nature,
     },
     category_name: category?.name ?? null,
+    account_name: null,
   };
 }
 
 function confirmationReply(pending: PendingFinanceTransaction): string {
   const type = pending.transaction.nature === "expense" ? "gasto" : "ingreso";
   const category = pending.category_name ?? "Sin categoria";
+  const account = pending.account_name ?? "Sin cuenta";
   return [
     "Voy a registrar:",
     `Tipo: ${type}`,
     `Monto: ${pending.transaction.amount} ${pending.transaction.currency}`,
     `Nombre: ${pending.transaction.name}`,
+    `Cuenta: ${account}`,
     `Categoria: ${category}`,
     "Responde CONFIRMAR para guardar o CANCELAR.",
   ].join("\n");
 }
 
 async function handleFinanceContext(phone: string, text: string, context: SessionContext): Promise<OrchestratorResult> {
-  if (context.step !== "WAITING_CONFIRMATION") {
+  if (context.step !== "WAITING_CONFIRMATION" && context.step !== "WAITING_ACCOUNT") {
     await clearSessionContext(phone);
     return { handled: true, reply: "Reinicié el flujo financiero. Escribime de nuevo el movimiento." };
   }
@@ -329,6 +409,42 @@ async function handleFinanceContext(phone: string, text: string, context: Sessio
   if (normalized.includes("cancel")) {
     await clearSessionContext(phone);
     return { handled: true, reply: "Cancelado. No registré ningún movimiento." };
+  }
+
+  if (context.step === "WAITING_ACCOUNT") {
+    const pending = pendingFromContext(context);
+    const accounts = Array.isArray(context.data?.account_options)
+      ? (context.data.account_options as FinanceAccountOption[])
+      : [];
+    const account = resolveAccount(text, accounts);
+
+    if (!pending || accounts.length === 0) {
+      await clearSessionContext(phone);
+      return { handled: true, reply: "Se perdió el movimiento pendiente. Escribime el gasto o ingreso nuevamente." };
+    }
+
+    if (!account) {
+      return { handled: true, reply: formatAccountOptions(accounts) };
+    }
+
+    const nextPending: PendingFinanceTransaction = {
+      ...pending,
+      transaction: {
+        ...pending.transaction,
+        account_id: account.id,
+      },
+      account_name: account.label,
+    };
+
+    await setSessionContext(phone, {
+      module: "FINANCE",
+      step: "WAITING_CONFIRMATION",
+      data: {
+        pending_transaction: nextPending,
+      },
+    });
+
+    return { handled: true, reply: confirmationReply(nextPending) };
   }
 
   if (!normalized.includes("confirm")) {
@@ -343,6 +459,28 @@ async function handleFinanceContext(phone: string, text: string, context: Sessio
   if (!pending) {
     await clearSessionContext(phone);
     return { handled: true, reply: "Se perdió el movimiento pendiente. Escribime el gasto o ingreso nuevamente." };
+  }
+
+  if (!pending.transaction.account_id) {
+    const accountResult = await resolveAccountForPending();
+    if (!accountResult) {
+      return { handled: true, reply: "No encontré cuentas en Sure para registrar el movimiento." };
+    }
+
+    if (Array.isArray(accountResult)) {
+      await setSessionContext(phone, {
+        module: "FINANCE",
+        step: "WAITING_ACCOUNT",
+        data: {
+          pending_transaction: pending,
+          account_options: accountResult,
+        },
+      });
+      return { handled: true, reply: formatAccountOptions(accountResult) };
+    }
+
+    pending.transaction.account_id = accountResult.id;
+    pending.account_name = accountResult.label;
   }
 
   await createTransaction(pending.transaction);
@@ -410,6 +548,27 @@ export async function tryHandleFinanceFlow(input: OrchestratorInput): Promise<Or
     }
 
     const pending = await buildPendingTransaction(parsed);
+    const accountResult = await resolveAccountForPending();
+
+    if (!accountResult) {
+      return { handled: true, reply: "No encontré cuentas en Sure para registrar el movimiento." };
+    }
+
+    if (Array.isArray(accountResult)) {
+      await setSessionContext(phone, {
+        module: "FINANCE",
+        step: "WAITING_ACCOUNT",
+        data: {
+          pending_transaction: pending,
+          account_options: accountResult,
+        },
+      });
+      return { handled: true, reply: formatAccountOptions(accountResult) };
+    }
+
+    pending.transaction.account_id = accountResult.id;
+    pending.account_name = accountResult.label;
+
     await setSessionContext(phone, {
       module: "FINANCE",
       step: "WAITING_CONFIRMATION",
