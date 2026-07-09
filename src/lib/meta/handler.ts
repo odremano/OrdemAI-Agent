@@ -7,6 +7,7 @@ import {
   updateMessageWaId,
   wasMessageProcessed,
 } from "@/lib/db";
+import { tryHandleFinanceFlow } from "@/lib/finance/orchestrator";
 import { sendTextMessage } from "@/lib/meta/client";
 import { generateAssistantReply } from "@/lib/openrouter";
 
@@ -52,6 +53,31 @@ async function handleIncomingMessage(msg: AnyRecord, pushName: string | null): P
 
   const freshConversation = getConversationById(conversation.id);
   if (!freshConversation || freshConversation.mode !== "AI") {
+    return;
+  }
+
+  try {
+    const finance = await tryHandleFinanceFlow({
+      phone,
+      text,
+    });
+
+    if (finance.handled) {
+      const reply = finance.reply?.trim();
+      if (!reply) return;
+
+      const replyMessageId = insertMessage(conversation.id, "assistant", reply, null);
+      const sent = await sendTextMessage(phone, reply);
+      updateMessageWaId(replyMessageId, sent.wa_message_id);
+      console.log(`[wh] -> enviado (finance) a ${phone} (wamid: ${sent.wa_message_id})`);
+      return;
+    }
+  } catch (error) {
+    console.error("[finance] error en orquestación:", error);
+    const reply = "No pude completar la operación financiera ahora. Revisa la configuración de Sure o intenta nuevamente en unos minutos.";
+    const replyMessageId = insertMessage(conversation.id, "assistant", reply, null);
+    const sent = await sendTextMessage(phone, reply);
+    updateMessageWaId(replyMessageId, sent.wa_message_id);
     return;
   }
 

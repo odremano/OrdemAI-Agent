@@ -29,6 +29,11 @@ function getClient(): OpenAI {
   });
 }
 
+export interface FinanceCategoryCandidate {
+  id: string;
+  name: string;
+}
+
 export async function generateAssistantReply(history: Message[]): Promise<string> {
   const model = process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini";
   const maxTokens = getMaxTokens();
@@ -52,4 +57,48 @@ export async function generateAssistantReply(history: Message[]): Promise<string
   }
 
   return content;
+}
+
+export async function chooseFinanceCategory(input: {
+  nature: "expense" | "income";
+  amount: number;
+  currency: string;
+  description: string;
+  categories: FinanceCategoryCandidate[];
+}): Promise<string | null> {
+  if (input.categories.length === 0) return null;
+
+  const categoryList = input.categories
+    .slice(0, 120)
+    .map((category) => `- ${category.id}: ${category.name}`)
+    .join("\n");
+
+  const response = await getClient().chat.completions.create({
+    model: process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini",
+    messages: [
+      {
+        role: "system",
+        content:
+          "Eres un clasificador de categorias financieras. Debes responder solo con el id exacto de una categoria existente. No expliques nada. Si ninguna aplica, responde null.",
+      },
+      {
+        role: "user",
+        content: [
+          `Tipo: ${input.nature}`,
+          `Monto: ${input.amount} ${input.currency}`,
+          `Descripcion: ${input.description}`,
+          "Categorias disponibles:",
+          categoryList,
+        ].join("\n"),
+      },
+    ],
+    temperature: 0.1,
+    max_tokens: 30,
+  });
+
+  const content = response.choices[0]?.message?.content?.trim();
+  if (!content || content.toLowerCase() === "null") return null;
+
+  const cleaned = content.replace(/^['"]|['"]$/g, "").trim();
+  return input.categories.some((category) => category.id === cleaned) ? cleaned : null;
 }
